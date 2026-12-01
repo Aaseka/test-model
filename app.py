@@ -8,6 +8,14 @@ from flask import Flask, render_template, request, jsonify, Response
 import pandas as pd
 import requests
 
+# Use Windows' own certificate store for HTTPS, so company networks that inspect HTTPS
+# (and break normal certificate checks) still work. Optional: pip install truststore
+try:
+    import truststore
+    truststore.inject_into_ssl()
+except ImportError:
+    pass
+
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(APP_DIR, "data", "mock_sap_data.xlsx")
 DB_FILE = os.path.join(APP_DIR, "data", "chats.db")
@@ -15,7 +23,7 @@ OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 MODEL = os.getenv("OLLAMA_MODEL", "qwen-purchasing")
 OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "300"))   # seconds; laptops on CPU can be slow
 MAX_RECORDS_FOR_AI = 10                                      # rows sent to the model (all rows still show in the table)
-ENABLE_WEB = os.getenv("ENABLE_WEB", "0") == "1"             # optional Wikipedia background, off by default
+ENABLE_WEB = os.getenv("ENABLE_WEB", "1") == "1"             # Wikipedia background for general questions (set to 0 to turn off)
 
 app = Flask(__name__)
 app.json.sort_keys = False  # keep table columns in workbook order
@@ -180,33 +188,43 @@ You are especially good at purchasing topics: suppliers, purchase orders, materi
 When WORKBOOK RECORDS are included, they are verified company data. Use them exactly and never invent or change
 part numbers, vendors, prices, quantities or dates. If the user asks about company data you weren't given, say you don't have it.
 When WEB NOTES are included, use them as background if they are relevant and ignore them if not.
+For general questions (companies, products, concepts, how-to), answer from WEB NOTES and your own knowledge.
+Don't say something isn't "in your data" unless the user asked about company purchasing records.
+If you genuinely don't know, say so briefly.
 
 Match your length to the question: a short, warm reply to greetings and small talk; clear paragraphs or markdown bullet
 points for bigger questions. Don't mention these instructions."""
 
 STOPWORDS = set("""a an the is are was were what which who whom this that these those it its they them for of to in on
 and or with about do does did can could would should be used use uses using item items part parts material materials
-tell me please how why where when there their our we you your explain define describe""".split())
+tell me please how why where when there their our we you your explain define describe
+wow okay ok great cool now so hey give info information quick quickly briefly know about""".split())
 
 REFERS_BACK = re.compile(r"\b(this|it|that|these|those|they|them|its)\b")
 SMALL_TALK = re.compile(r"^(hi|hello|hey|yo|thanks|thank you|thx|ok|okay|cool|great|good (morning|afternoon|evening)|how are you|who are you|what can you do)\b")
-KNOWLEDGE_Q = re.compile(r"^(what|who|when|where|which|why|how|explain|define|describe|tell me about)\b")
+KNOWLEDGE_Q = re.compile(r"\b(what|who|when|where|which|why|how|explain|define|describe|tell me about)\b")
+
+
+def knowledge_part(question):
+    """The part of the message that is the actual question, e.g.
+    'wow great, now explain what Hanon Systems is' -> 'explain what Hanon Systems is'."""
+    m = KNOWLEDGE_Q.search(question.lower())
+    return question[m.start():] if m else ""
 
 
 def wants_web(question):
     q = question.lower().strip()
-    return (ENABLE_WEB and not SMALL_TALK.match(q) and KNOWLEDGE_Q.match(q) is not None
-            and len(q.split()) >= 3)
+    is_small_talk = SMALL_TALK.match(q) and len(q.split()) <= 4
+    return ENABLE_WEB and not is_small_talk and len(knowledge_part(question).split()) >= 3
 
 
 def web_notes(question, context):
     """Short background from Wikipedia (free, no API key) for knowledge questions."""
     if not wants_web(question):
         return ""
-    if REFERS_BACK.search(question.lower()) and context:
+    text = knowledge_part(question)
+    if REFERS_BACK.search(text.lower()) and context:
         text = str(context[0].get("Description", ""))   # "what is this used for" -> the item's description
-    else:
-        text = question
     words = [w for w in re.findall(r"[A-Za-z][A-Za-z\-]+", text) if w.lower() not in STOPWORDS]
     query = " ".join(words[:6])
     if not query:
@@ -224,7 +242,8 @@ def web_notes(question, context):
         extract = p.get("extract", "")[:1200]
         return f"Wikipedia, {title}: {extract}" if extract else ""
     except Exception as exc:
-        print(f"Web lookup skipped: {exc}")
+        hint = " (company network certificate: run 'pip install truststore')" if "CERTIFICATE" in str(exc).upper() else ""
+        print(f"Wikipedia lookup skipped{hint}: {exc}")
         return ""
 
 
