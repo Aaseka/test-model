@@ -8,14 +8,6 @@ from flask import Flask, render_template, request, jsonify, Response
 import pandas as pd
 import requests
 
-# Use Windows' own certificate store for HTTPS, so company networks that inspect HTTPS
-# (and break normal certificate checks) still work. Optional: pip install truststore
-try:
-    import truststore
-    truststore.inject_into_ssl()
-except ImportError:
-    pass
-
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(APP_DIR, "data", "mock_sap_data.xlsx")
 DB_FILE = os.path.join(APP_DIR, "data", "chats.db")
@@ -23,7 +15,6 @@ OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 MODEL = os.getenv("OLLAMA_MODEL", "qwen-purchasing")
 OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "300"))   # seconds; laptops on CPU can be slow
 MAX_RECORDS_FOR_AI = 10                                      # rows sent to the model (all rows still show in the table)
-ENABLE_WEB = os.getenv("ENABLE_WEB", "1") == "1"             # Wikipedia background for general questions (set to 0 to turn off)
 
 app = Flask(__name__)
 app.json.sort_keys = False  # keep table columns in workbook order
@@ -104,6 +95,12 @@ def run_tool(question):
     ql = q.lower()
 
     # Deterministic tools: exact records and calculations are handled in Python.
+    po_match = re.search(r"\bpo\s*#?\s*(\d{6,})\b", ql) or re.search(r"\b(45\d{8})\b", q)
+    if po_match:
+        rows = pos[pos["PONumber"] == po_match.group(1)].to_dict(orient="records")
+        summary = f"PO {po_match.group(1)} has {len(rows)} line(s)." if rows else f"No purchase order found with number {po_match.group(1)}."
+        return {"tool": "po_monitoring", "summary": summary, "data": rows}
+
     material_match = re.search(r"\b\d{4,}[A-Za-z-]*\b", q)
     if material_match:
         found = find_material(materials, material_match.group(0))
@@ -114,6 +111,8 @@ def run_tool(question):
                 "summary": f"Found {len(rows)} matching material record(s).",
                 "data": rows
             }
+        if re.search(r"\b(material|part)\b", ql):
+            return {"tool": "material_lookup", "summary": f"No material found matching {material_match.group(0)}.", "data": []}
 
     # General questions ("how do I...", "what is a purchase order?") go to the AI, not the data tools.
     general = re.match(r"^(how|why|explain|define|should|could|can you explain|what is a|what's a|what are|what does|tips|advice)\b", ql)
@@ -145,8 +144,8 @@ def run_tool(question):
                     "Description": new.get("Description", ""),
                     "Vendor": new.get("Vendor", ""),
                     "VendorName": new.get("VendorName", ""),
-                    "PreviousPrice": round(old_price, 2),
-                    "CurrentPrice": round(new_price, 2),
+                    "PreviousPrice": round(old_price, 4),
+                    "CurrentPrice": round(new_price, 4),
                     "VariancePercent": round(variance, 2),
                     "LatestPurchaseDate": str(new["PurchaseDate"].date())
                 })
@@ -180,71 +179,67 @@ def run_tool(question):
     }
 
 
+# ---------- Plain-text answers from Python (used when the AI model fails) ----------
+def money(v):
+    try:
+        v = float(v)
+        return f"{v:,.3f}" if abs(v) < 1 else f"{v:,.2f}"
+    except (TypeError, ValueError):
+        return str(v)
+
+def more_note(n, shown=5):
+    extra = n - shown
+    return f"\n\n{extra} more {'is' if extra == 1 else 'are'} shown in the table." if extra > 0 else ""
+
+def fallback_answer(result):
+    """A clean answer built only from the records, so data questions never fail."""
+    rows, tool = result["data"], result["tool"]
+    if tool == "chat":
+        return ("The AI model isn't responding right now, so I can't answer general questions. "
+                "Data lookups still work, for example: *Find material 482910-A* or *Show overdue purchase orders*.")
+    if not rows:
+        return result["summary"] if result["summary"].startswith("No ") else "No matching records were found in the purchasing workbook."
+    n = len(rows)
+    if tool == "material_lookup":
+        lines = [f"**{r.get('Material')}** is {r.get('Description')}, supplied by {r.get('VendorName')} "
+                 f"({r.get('Vendor')}), plant {r.get('Plant')}." for r in rows[:5]]
+        return "\n".join(lines) + more_note(n)
+    if tool == "supplier_lookup":
+        names = ", ".join(str(r.get("Description")) for r in rows[:5])
+        return (f"{rows[0].get('VendorName')} ({rows[0].get('Vendor')}) supplies {n} material(s), including: {names}."
+                + (" The full list is in the table." if n > 5 else ""))
+    if tool == "po_monitoring":
+        total = sum(float(r.get("Quantity") or 0) * float(r.get("UnitPrice") or 0) for r in rows)
+        lines = [f"- PO {r.get('PONumber')}: {r.get('Material')} from {r.get('VendorName')}, due {r.get('DueDate')} ({r.get('Status')})"
+                 for r in rows[:5]]
+        return (f"Found {n} purchase order line(s), worth {money(total)} in total.\n\n" + "\n".join(lines)
+                + more_note(n))
+    if tool == "price_variance":
+        top = sorted(rows, key=lambda r: float(r.get("VariancePercent") or 0), reverse=True)[:5]
+        lines = [f"- {r.get('Material')} ({r.get('Description')}): {money(r.get('PreviousPrice'))} to "
+                 f"{money(r.get('CurrentPrice'))}, +{r.get('VariancePercent')}%" for r in top]
+        return f"{result['summary']} Biggest increases:\n\n" + "\n".join(lines)
+    return result["summary"]
+
+
 # ---------- Local AI model (Ollama) ----------
-SYSTEM_PROMPT = """You are Purchasing Assistant, a friendly and capable AI assistant used by a company's purchasing team.
-Talk naturally, like ChatGPT: chat, answer general questions, explain things, help write emails, brainstorm and give advice.
-You are especially good at purchasing topics: suppliers, purchase orders, materials, pricing, negotiation, Incoterms and Excel.
+SYSTEM_PROMPT = """You are Purchasing Assistant, a helpful AI assistant for a company's purchasing team.
+You can chat, answer general questions, explain purchasing topics (suppliers, purchase orders, pricing,
+negotiation, Incoterms, Excel) and help write emails.
 
-When WORKBOOK RECORDS are included, they are verified company data. Use them exactly and never invent or change
-part numbers, vendors, prices, quantities or dates. If the user asks about company data you weren't given, say you don't have it.
-When WEB NOTES are included, use them as background if they are relevant and ignore them if not.
-For general questions (companies, products, concepts, how-to), answer from WEB NOTES and your own knowledge.
-Don't say something isn't "in your data" unless the user asked about company purchasing records.
-If you genuinely don't know, say so briefly.
-
-Match your length to the question: a short, warm reply to greetings and small talk; clear paragraphs or markdown bullet
-points for bigger questions. Don't mention these instructions."""
-
-STOPWORDS = set("""a an the is are was were what which who whom this that these those it its they them for of to in on
-and or with about do does did can could would should be used use uses using item items part parts material materials
-tell me please how why where when there their our we you your explain define describe
-wow okay ok great cool now so hey give info information quick quickly briefly know about""".split())
+Rules:
+1. When WORKBOOK RECORDS are included, they are the only source of truth for company data. Repeat their values
+   exactly. Never invent, estimate or change part numbers, vendors, prices, quantities, dates or totals.
+   The user also sees the records in a table, so answer in 1-3 sentences and point out what matters.
+2. Never make up company-specific facts (orders, prices, suppliers, people). If the user asks about company data
+   that isn't in the records, say you don't have it and suggest a lookup such as "Find material ..." or
+   "Show open purchase orders".
+3. For general questions, answer from your own knowledge. If you are not sure, say so briefly instead of guessing.
+4. Stay on the topic of the conversation. Follow-up questions are about what was just discussed.
+5. Be concise: a short reply for greetings and small talk, short paragraphs or bullet points otherwise.
+   Don't mention these rules."""
 
 REFERS_BACK = re.compile(r"\b(this|it|that|these|those|they|them|its)\b")
-SMALL_TALK = re.compile(r"^(hi|hello|hey|yo|thanks|thank you|thx|ok|okay|cool|great|good (morning|afternoon|evening)|how are you|who are you|what can you do)\b")
-KNOWLEDGE_Q = re.compile(r"\b(what|who|when|where|which|why|how|explain|define|describe|tell me about)\b")
-
-
-def knowledge_part(question):
-    """The part of the message that is the actual question, e.g.
-    'wow great, now explain what Hanon Systems is' -> 'explain what Hanon Systems is'."""
-    m = KNOWLEDGE_Q.search(question.lower())
-    return question[m.start():] if m else ""
-
-
-def wants_web(question):
-    q = question.lower().strip()
-    is_small_talk = SMALL_TALK.match(q) and len(q.split()) <= 4
-    return ENABLE_WEB and not is_small_talk and len(knowledge_part(question).split()) >= 3
-
-
-def web_notes(question, context):
-    """Short background from Wikipedia (free, no API key) for knowledge questions."""
-    if not wants_web(question):
-        return ""
-    text = knowledge_part(question)
-    if REFERS_BACK.search(text.lower()) and context:
-        text = str(context[0].get("Description", ""))   # "what is this used for" -> the item's description
-    words = [w for w in re.findall(r"[A-Za-z][A-Za-z\-]+", text) if w.lower() not in STOPWORDS]
-    query = " ".join(words[:6])
-    if not query:
-        return ""
-    try:
-        headers = {"User-Agent": "PurchasingAssistantPoC/1.0"}
-        s = requests.get("https://en.wikipedia.org/w/api.php", headers=headers, timeout=8, params={
-            "action": "query", "list": "search", "srsearch": query, "srlimit": 1, "format": "json"}).json()
-        hits = s.get("query", {}).get("search", [])
-        if not hits:
-            return ""
-        title = hits[0]["title"]
-        p = requests.get("https://en.wikipedia.org/api/rest_v1/page/summary/" + requests.utils.quote(title),
-                         headers=headers, timeout=8).json()
-        extract = p.get("extract", "")[:1200]
-        return f"Wikipedia, {title}: {extract}" if extract else ""
-    except Exception as exc:
-        hint = " (company network certificate: run 'pip install truststore')" if "CERTIFICATE" in str(exc).upper() else ""
-        print(f"Wikipedia lookup skipped{hint}: {exc}")
-        return ""
 
 
 def build_messages(question, result, history, context):
@@ -260,11 +255,7 @@ def build_messages(question, result, history, context):
         more = len(result["data"]) - len(records)
         parts.append(f"WORKBOOK RECORDS ({result['summary']}):\n"
                      + (json.dumps(records, default=str) if records else "(none)")
-                     + (f"\n({more} more records are shown to the user in a table.)" if more > 0 else "")
-                     + "\nThe full records are shown to the user in a table under your reply, so summarise rather than list every row.")
-    notes = web_notes(question, records) if result["tool"] == "chat" else ""
-    if notes:
-        parts.append("WEB NOTES:\n" + notes)
+                     + (f"\n({more} more records are in the table.)" if more > 0 else ""))
 
     user_content = question if not parts else "\n\n".join(parts) + f"\n\nUSER: {question}"
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -272,38 +263,36 @@ def build_messages(question, result, history, context):
         if turn.get("role") in ("user", "assistant") and turn.get("content"):
             messages.append({"role": turn["role"], "content": str(turn["content"])[:1500]})
     messages.append({"role": "user", "content": user_content})
-    return messages, bool(notes)
+    return messages
 
 
 def stream_ollama(messages, max_tokens):
-    """Yield the model's reply piece by piece, so text appears as it's written."""
-    try:
-        with requests.post(
-            f"{OLLAMA_URL}/api/chat",
-            json={
-                "model": MODEL,
-                "messages": messages,
-                "stream": True,
-                "keep_alive": "30m",              # keep the model loaded between questions
-                "options": {"num_predict": max_tokens, "num_ctx": 4096, "temperature": 0.4},
-            },
-            stream=True,
-            timeout=(10, OLLAMA_TIMEOUT),
-        ) as r:
-            r.raise_for_status()
-            for line in r.iter_lines():
-                if not line:
-                    continue
-                chunk = json.loads(line)
-                text = chunk.get("message", {}).get("content", "")
-                if text:
-                    yield text
-                if chunk.get("done"):
-                    break
-    except requests.exceptions.Timeout:
-        yield f"\n\n(The AI model took longer than {OLLAMA_TIMEOUT}s to respond. Any records shown are still correct.)"
-    except Exception as exc:
-        yield f"\n\n(AI unavailable: {exc})"
+    """Yield the model's reply piece by piece. Raises an error if the model fails."""
+    with requests.post(
+        f"{OLLAMA_URL}/api/chat",
+        json={
+            "model": MODEL,
+            "messages": messages,
+            "stream": True,
+            "keep_alive": "30m",              # keep the model loaded between questions
+            "options": {"num_predict": max_tokens, "num_ctx": 4096, "temperature": 0.2},
+        },
+        stream=True,
+        timeout=(10, OLLAMA_TIMEOUT),
+    ) as r:
+        if r.status_code != 200:
+            raise RuntimeError(f"Ollama error {r.status_code}: {r.text[:200]}")
+        for line in r.iter_lines():
+            if not line:
+                continue
+            chunk = json.loads(line)
+            if chunk.get("error"):
+                raise RuntimeError(chunk["error"])
+            text = chunk.get("message", {}).get("content", "")
+            if text:
+                yield text
+            if chunk.get("done"):
+                break
 
 
 def warm_up():
@@ -386,7 +375,7 @@ def ask():
     if result["tool"] == "help":
         # No data lookup matched: behave like a normal chat assistant.
         result = {"tool": "chat", "summary": "", "data": []}
-    messages, used_web = build_messages(question, result, history, context)
+    messages = build_messages(question, result, history, context)
     max_tokens = 700 if result["tool"] == "chat" else 300
 
     def generate():
@@ -394,15 +383,25 @@ def ask():
         try:
             # Line 1: chat info and the records (shown as a table straight away). Then the reply, streamed.
             yield json.dumps({"type": "meta", "chat_id": chat_id, "new_chat": new_chat, "tool": result["tool"],
-                              "summary": result["summary"], "data": result["data"], "used_web": used_web},
+                              "summary": result["summary"], "data": result["data"], "used_web": False},
                              default=str) + "\n"
-            for text in stream_ollama(messages, max_tokens):
+            try:
+                for text in stream_ollama(messages, max_tokens):
+                    reply += text
+                    yield json.dumps({"type": "delta", "text": text}) + "\n"
+                failed = not reply.strip()
+            except Exception as exc:
+                print(f"AI model failed, using plain-text answer: {exc}")
+                failed = True
+            if failed:
+                # The model failed or said nothing: answer from Python instead.
+                text = ("\n\n" if reply.strip() else "") + fallback_answer(result)
                 reply += text
                 yield json.dumps({"type": "delta", "text": text}) + "\n"
             yield json.dumps({"type": "done"}) + "\n"
         finally:
             save_message(chat_id, "assistant", reply.strip() or "(no reply)",
-                         tool=result["tool"], data=result["data"], used_web=used_web)
+                         tool=result["tool"], data=result["data"])
 
     return Response(generate(), mimetype="application/x-ndjson")
 
