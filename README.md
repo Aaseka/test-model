@@ -5,6 +5,7 @@ A small, local proof of concept:
 - Python performs exact lookups and price calculations against a mock Excel workbook.
 - Ollama/Qwen explains the results and can also chat normally.
 - Chats are saved in `data/chats.db`, so they're still there after a restart.
+- If the AI model is unavailable, data questions still get a plain answer straight from the workbook.
 - No cloud AI, API keys or live SAP connection.
 
 ## Requirements
@@ -33,6 +34,7 @@ ollama list
 - Show materials for vendor V1001
 - Show open purchase orders
 - Show overdue purchase orders
+- What's on PO 4500012066?
 - Find price increases above 5%
 - What is this used for? (after a lookup)
 
